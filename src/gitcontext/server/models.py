@@ -73,6 +73,11 @@ class UserLoginRequest(BaseModel):
     password: str = Field(..., description="Password")
 
 
+class SetPasswordRequest(BaseModel):
+    password: str = Field(..., min_length=6, max_length=256, description="New password (6-256 characters)")
+    email: Optional[str] = Field(default=None, description="Email address (required if account has none)")
+
+
 class GitHubLinkTokenRequest(BaseModel):
     token: str = Field(..., description="GitHub Personal Access Token to link to current account")
 

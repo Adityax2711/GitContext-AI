@@ -155,6 +155,13 @@ class QdrantVectorStore:
         ]
 
         try:
+            # Recreate collection so stale vectors from a previous index are cleared
+            try:
+                self.client.delete_collection(self.collection_name)
+                self._init_collection()
+            except Exception:
+                pass
+
             embeddings = self._embed_texts(texts)
             points = []
             for idx, (chunk, emb) in enumerate(zip(chunks, embeddings)):

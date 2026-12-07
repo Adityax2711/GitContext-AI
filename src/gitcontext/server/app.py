@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -44,17 +44,18 @@ def create_app() -> FastAPI:
     frontend_dist = workspace_root / "frontend" / "dist"
 
     if frontend_dist.is_dir():
-        app.mount("/assets", StaticFiles(directory=str(frontend_dist / "assets")), name="assets")
+        dist_root = frontend_dist.resolve()
+        app.mount("/assets", StaticFiles(directory=str(dist_root / "assets")), name="assets")
 
         @app.get("/{full_path:path}")
         async def serve_spa(full_path: str):
             # Don't intercept API routes
-            if full_path.startswith("api/"):
-                return {"error": "API route not found"}
-            file_target = frontend_dist / full_path
-            if file_target.is_file():
+            if full_path == "api" or full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="API route not found")
+            file_target = (dist_root / full_path).resolve()
+            if file_target.is_relative_to(dist_root) and file_target.is_file():
                 return FileResponse(file_target)
-            return FileResponse(frontend_dist / "index.html")
+            return FileResponse(dist_root / "index.html")
 
     return app
 

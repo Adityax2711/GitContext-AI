@@ -1,5 +1,12 @@
 """GitContext: AI-powered codebase intelligence copilot."""
 
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv()
+except ImportError:
+    pass
+
 from gitcontext.assistant import AssistantResponse, CodeAssistant, ask_codebase
 from gitcontext.citations import Citation, CitationVerificationResult, verify_citations
 from gitcontext.generation import GenerationResult, generate_answer

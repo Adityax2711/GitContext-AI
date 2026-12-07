@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useCallback } from 'react'
 import {
   X,
   Search,
@@ -28,6 +28,7 @@ import {
   logoutGitHub,
   logoutUser,
   registerUser,
+  setAccountPassword,
   startGitHubOAuth,
   validateGitHubUrl,
 } from '../api'
@@ -74,7 +75,9 @@ export const GitHubModal: React.FC<GitHubModalProps> = ({
   externalError,
   showReposOnOpen,
 }) => {
-  const [activeTab, setActiveTab] = useState<'import' | 'my-repos' | 'auth'>('import')
+  const [activeTab, setActiveTab] = useState<'import' | 'my-repos' | 'auth'>(
+    externalError ? 'auth' : showReposOnOpen ? 'my-repos' : 'import'
+  )
 
   // Import form state
   const [repoUrl, setRepoUrl] = useState('')
@@ -91,7 +94,7 @@ export const GitHubModal: React.FC<GitHubModalProps> = ({
   const [passwordInput, setPasswordInput] = useState('')
   const [nameInput, setNameInput] = useState('')
   const [isAuthLoading, setIsAuthLoading] = useState(false)
-  const [authError, setAuthError] = useState<string | null>(null)
+  const [authError, setAuthError] = useState<string | null>(externalError ?? null)
   const [authSuccess, setAuthSuccess] = useState<string | null>(null)
 
   // PAT Token connection state
@@ -99,32 +102,25 @@ export const GitHubModal: React.FC<GitHubModalProps> = ({
   const [isConnectingPat, setIsConnectingPat] = useState(false)
   const [patError, setPatError] = useState<string | null>(null)
 
+  // Set Password state (for OAuth-only accounts)
+  const [setPwEmail, setSetPwEmail] = useState('')
+  const [setPwInput, setSetPwInput] = useState('')
+  const [isSettingPw, setIsSettingPw] = useState(false)
+  const [setPwError, setSetPwError] = useState<string | null>(null)
+  const [setPwSuccess, setSetPwSuccess] = useState<string | null>(null)
+
   // User repositories state
   const [userRepos, setUserRepos] = useState<GitHubRepoSummary[]>([])
   const [repoFilter, setRepoFilter] = useState('')
   const [isLoadingRepos, setIsLoadingRepos] = useState(false)
   const [reposError, setReposError] = useState<string | null>(null)
 
-  useEffect(() => {
-    if (isOpen && (githubUser || currentUser?.github?.connected)) {
-      loadUserRepos()
-    }
-  }, [isOpen, githubUser, currentUser])
+  const isSignedInAccount = currentUser?.id != null
+  const isGitHubConnected = Boolean(githubUser || currentUser?.github?.connected)
+  const displayLogin = githubUser?.login || currentUser?.github?.login
+  const displayAvatar = githubUser?.avatar_url || currentUser?.github?.avatar_url
 
-  // Returning from a successful GitHub login: land directly on the user's repository list
-  useEffect(() => {
-    if (isOpen && showReposOnOpen && !externalError) setActiveTab('my-repos')
-  }, [isOpen, showReposOnOpen, externalError])
-
-  // Show an error returned by the GitHub OAuth callback (e.g. access denied, bad code)
-  useEffect(() => {
-    if (externalError) {
-      setAuthError(externalError)
-      setActiveTab('auth')
-    }
-  }, [externalError])
-
-  const loadUserRepos = async () => {
+  const loadUserRepos = useCallback(async () => {
     setIsLoadingRepos(true)
     setReposError(null)
     try {
@@ -137,7 +133,13 @@ export const GitHubModal: React.FC<GitHubModalProps> = ({
     } finally {
       setIsLoadingRepos(false)
     }
-  }
+  }, [])
+
+  useEffect(() => {
+    if (isOpen && isGitHubConnected) {
+      void loadUserRepos()
+    }
+  }, [isOpen, isGitHubConnected, currentUser?.id, loadUserRepos])
 
   // Pre-validate repository URL as user types or pastes
   const handleUrlBlur = async () => {
@@ -235,7 +237,7 @@ export const GitHubModal: React.FC<GitHubModalProps> = ({
           password: passwordInput,
         })
         if (onCurrentUserUpdated) onCurrentUserUpdated(res.user)
-        if (res.user.github?.login) {
+        if (res.user.github?.connected && res.user.github?.login) {
           onUserUpdated({
             login: res.user.github.login,
             id: res.user.github.id || 0,
@@ -244,6 +246,8 @@ export const GitHubModal: React.FC<GitHubModalProps> = ({
             public_repos: 0,
             total_private_repos: 0,
           })
+        } else {
+          onUserUpdated(null)
         }
         setAuthSuccess('Signed in successfully!')
       }
@@ -286,20 +290,36 @@ export const GitHubModal: React.FC<GitHubModalProps> = ({
   // Personal Access Token link handler
   const handleConnectPat = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!patInput.trim()) return
+    const token = patInput.trim()
+    if (!token) return
 
     setIsConnectingPat(true)
     setPatError(null)
 
     try {
-      const res = await linkGitHubToken(patInput.trim())
-      if (res.user && onCurrentUserUpdated) {
-        onCurrentUserUpdated(res.user)
+      if (isSignedInAccount) {
+        const res = await linkGitHubToken(token)
+        if (res.user && onCurrentUserUpdated) {
+          onCurrentUserUpdated(res.user)
+        }
+        if (res.user?.github?.login) {
+          onUserUpdated({
+            login: res.user.github.login,
+            id: res.user.github.id || 0,
+            avatar_url: res.user.github.avatar_url || '',
+            html_url: `https://github.com/${res.user.github.login}`,
+            public_repos: 0,
+            total_private_repos: 0,
+          })
+        }
+      } else {
+        const ghUser = await loginGitHub(token)
+        onUserUpdated(ghUser.user)
       }
-      const ghUser = await loginGitHub(patInput.trim())
-      onUserUpdated(ghUser.user)
       setPatInput('')
-      await loadUserRepos()
+      if (isGitHubConnected) {
+        await loadUserRepos()
+      }
       setActiveTab('my-repos')
     } catch (e: any) {
       setPatError(e.message || 'Failed to connect GitHub token')
@@ -308,31 +328,70 @@ export const GitHubModal: React.FC<GitHubModalProps> = ({
     }
   }
 
+  // Set password handler for OAuth-created accounts
+  const handleSetPassword = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!setPwInput) return
+
+    setIsSettingPw(true)
+    setSetPwError(null)
+    setSetPwSuccess(null)
+
+    try {
+      const res = await setAccountPassword({
+        password: setPwInput,
+        email: !currentUser?.email ? setPwEmail.trim() || undefined : undefined,
+      })
+      if (res.user && onCurrentUserUpdated) {
+        onCurrentUserUpdated(res.user)
+      }
+      setSetPwInput('')
+      setSetPwEmail('')
+      setSetPwSuccess('Password saved! You can now sign in with email or disconnect GitHub.')
+    } catch (e: any) {
+      setSetPwError(e.message || 'Failed to set password')
+    } finally {
+      setIsSettingPw(false)
+    }
+  }
+
   // Disconnect GitHub handler
   const handleDisconnectGitHub = async () => {
+    setAuthError(null)
     try {
-      await disconnectGitHub()
-      if (currentUser && onCurrentUserUpdated) {
-        onCurrentUserUpdated({
-          ...currentUser,
-          github: { connected: false, login: null, avatar_url: null },
-        })
+      const res = await disconnectGitHub()
+      if (onCurrentUserUpdated) {
+        if (res.user) {
+          onCurrentUserUpdated(res.user)
+        } else if (currentUser) {
+          onCurrentUserUpdated({
+            ...currentUser,
+            github: { connected: false, login: null, avatar_url: null },
+          })
+        }
       }
       onUserUpdated(null)
       setUserRepos([])
     } catch (e: any) {
-      alert(e.message || 'Failed to disconnect GitHub')
+      setAuthError(e.message || 'Failed to disconnect GitHub')
     }
   }
 
   // Sign out handler
   const handleSignOut = async () => {
     try {
-      await logoutUser()
-      await logoutGitHub()
+      if (isSignedInAccount) {
+        await logoutUser()
+      } else {
+        await logoutGitHub()
+      }
       if (onCurrentUserUpdated) onCurrentUserUpdated(null)
       onUserUpdated(null)
       setUserRepos([])
+      setAuthError(null)
+      setPatError(null)
+      setSetPwError(null)
+      setSetPwSuccess(null)
       setActiveTab('auth')
     } catch (e) {
       console.error('Sign out failed:', e)
@@ -352,10 +411,6 @@ export const GitHubModal: React.FC<GitHubModalProps> = ({
   ]
 
   if (!isOpen) return null
-
-  const isGitHubConnected = Boolean(githubUser || currentUser?.github?.connected)
-  const displayLogin = githubUser?.login || currentUser?.github?.login
-  const displayAvatar = githubUser?.avatar_url || currentUser?.github?.avatar_url
 
   return (
     <div className="modal-overlay" onClick={onClose}>
@@ -464,7 +519,7 @@ export const GitHubModal: React.FC<GitHubModalProps> = ({
           )}
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            {currentUser || isGitHubConnected ? (
+            {isSignedInAccount || isGitHubConnected ? (
               <button
                 onClick={handleSignOut}
                 style={{
@@ -872,8 +927,8 @@ export const GitHubModal: React.FC<GitHubModalProps> = ({
           {/* TAB 3: ACCOUNT & IDENTITY */}
           {activeTab === 'auth' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-              {/* If user is already logged in with email */}
-              {currentUser?.email ? (
+              {/* If user is signed in to an account (email or GitHub OAuth) */}
+              {isSignedInAccount && currentUser ? (
                 <div
                   style={{
                     padding: '16px',
@@ -890,8 +945,122 @@ export const GitHubModal: React.FC<GitHubModalProps> = ({
                   </div>
 
                   <div style={{ fontSize: '12px', color: '#8b949e', marginBottom: '6px' }}>
-                    Signed in as: <strong style={{ color: '#f0f6fc' }}>{currentUser.email}</strong>
+                    Signed in as:{' '}
+                    <strong style={{ color: '#f0f6fc' }}>
+                      {currentUser.email || currentUser.name || (displayLogin ? `@${displayLogin}` : `User #${currentUser.id}`)}
+                    </strong>
                   </div>
+
+                  {!currentUser.has_password && (
+                    <div
+                      style={{
+                        marginTop: '12px',
+                        padding: '12px',
+                        borderRadius: '6px',
+                        background: 'rgba(234, 179, 8, 0.06)',
+                        border: '1px solid rgba(234, 179, 8, 0.25)',
+                      }}
+                    >
+                      <div style={{ fontSize: '12px', fontWeight: 600, color: '#eab308', marginBottom: '4px' }}>
+                        Set Email &amp; Password
+                      </div>
+                      <div style={{ fontSize: '11px', color: '#8b949e', marginBottom: '8px' }}>
+                        Add a password to sign in with email or before disconnecting GitHub.
+                      </div>
+                      <form onSubmit={handleSetPassword} style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                        {!currentUser.email && (
+                          <input
+                            type="email"
+                            placeholder="Email address"
+                            value={setPwEmail}
+                            onChange={(e) => setSetPwEmail(e.target.value)}
+                            required
+                            style={{
+                              width: '100%',
+                              padding: '7px 10px',
+                              borderRadius: '6px',
+                              background: '#090c10',
+                              border: '1px solid rgba(255, 255, 255, 0.12)',
+                              color: '#f0f6fc',
+                              fontSize: '12px',
+                              outline: 'none',
+                            }}
+                          />
+                        )}
+                        <div style={{ display: 'flex', gap: '8px' }}>
+                          <input
+                            type="password"
+                            placeholder="New password (min 6 chars)"
+                            value={setPwInput}
+                            onChange={(e) => setSetPwInput(e.target.value)}
+                            required
+                            minLength={6}
+                            style={{
+                              flex: 1,
+                              padding: '7px 10px',
+                              borderRadius: '6px',
+                              background: '#090c10',
+                              border: '1px solid rgba(255, 255, 255, 0.12)',
+                              color: '#f0f6fc',
+                              fontSize: '12px',
+                              outline: 'none',
+                            }}
+                          />
+                          <button
+                            type="submit"
+                            disabled={isSettingPw || !setPwInput}
+                            style={{
+                              padding: '7px 12px',
+                              borderRadius: '6px',
+                              background: '#6366f1',
+                              border: 'none',
+                              color: '#ffffff',
+                              fontSize: '11px',
+                              fontWeight: 600,
+                              cursor: 'pointer',
+                            }}
+                          >
+                            {isSettingPw ? 'Saving...' : 'Save Password'}
+                          </button>
+                        </div>
+                        {setPwError && (
+                          <div style={{ fontSize: '11px', color: '#f85149' }}>{setPwError}</div>
+                        )}
+                      </form>
+                    </div>
+                  )}
+
+                  {setPwSuccess && (
+                    <div
+                      style={{
+                        marginTop: '10px',
+                        padding: '8px 12px',
+                        borderRadius: '6px',
+                        background: 'rgba(35, 134, 54, 0.15)',
+                        border: '1px solid rgba(35, 134, 54, 0.3)',
+                        color: '#3fb950',
+                        fontSize: '11px',
+                      }}
+                    >
+                      {setPwSuccess}
+                    </div>
+                  )}
+
+                  {authError && (
+                    <div
+                      style={{
+                        marginTop: '10px',
+                        padding: '8px 12px',
+                        borderRadius: '6px',
+                        background: 'rgba(248, 81, 73, 0.12)',
+                        border: '1px solid rgba(248, 81, 73, 0.3)',
+                        color: '#f85149',
+                        fontSize: '11px',
+                      }}
+                    >
+                      {authError}
+                    </div>
+                  )}
 
                   <div style={{ marginTop: '14px', borderTop: '1px solid rgba(255, 255, 255, 0.08)', paddingTop: '14px' }}>
                     <div style={{ fontSize: '12px', fontWeight: 600, color: '#f0f6fc', marginBottom: '8px' }}>
@@ -927,6 +1096,12 @@ export const GitHubModal: React.FC<GitHubModalProps> = ({
 
                         <button
                           onClick={handleDisconnectGitHub}
+                          disabled={!currentUser.has_password || !currentUser.email}
+                          title={
+                            !currentUser.has_password || !currentUser.email
+                              ? 'Set an email and password above before disconnecting GitHub'
+                              : 'Disconnect GitHub account'
+                          }
                           style={{
                             padding: '4px 10px',
                             borderRadius: '5px',
@@ -934,7 +1109,8 @@ export const GitHubModal: React.FC<GitHubModalProps> = ({
                             border: '1px solid rgba(248, 81, 73, 0.3)',
                             color: '#f85149',
                             fontSize: '11px',
-                            cursor: 'pointer',
+                            cursor: !currentUser.has_password || !currentUser.email ? 'not-allowed' : 'pointer',
+                            opacity: !currentUser.has_password || !currentUser.email ? 0.5 : 1,
                             display: 'flex',
                             alignItems: 'center',
                             gap: '4px',

@@ -35,6 +35,7 @@ class BugInvestigator:
         llm_client: Optional[LLMClient] = None,
         max_files_inspected: int = 10,
         timeout_seconds: int = 25,
+        vector_store: Optional[Any] = None,
     ) -> None:
         self.repo_path = Path(repo_path).resolve()
         self.index_dir = index_dir or get_default_index_dir()
@@ -45,6 +46,18 @@ class BugInvestigator:
         self.llm_client = llm_client
         self.max_files_inspected = max_files_inspected
         self.timeout_seconds = timeout_seconds
+        self.vector_store = vector_store
+        if self.vector_store is None:
+            qdrant_dir = self.index_dir / "qdrant"
+            if qdrant_dir.exists():
+                try:
+                    from gitcontext.vector_store import QdrantVectorStore
+
+                    vstore = QdrantVectorStore(storage_path=qdrant_dir, in_memory=False)
+                    if vstore.is_available():
+                        self.vector_store = vstore
+                except Exception:
+                    self.vector_store = None
 
     def investigate(
         self,
@@ -79,7 +92,12 @@ class BugInvestigator:
             active_chunks = [c for c in loaded if (self.repo_path / c.file_path).exists()] if loaded else []
 
         if active_chunks:
-            retrieval_results = hybrid_search(clean_query, active_chunks, top_k=5)
+            retrieval_results = hybrid_search(
+                clean_query,
+                active_chunks,
+                top_k=5,
+                vector_store=self.vector_store,
+            )
             evidence_chunks = [r.chunk for r in retrieval_results]
         else:
             # Fallback keyword search directly on repo

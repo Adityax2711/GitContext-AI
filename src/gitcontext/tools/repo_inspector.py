@@ -82,6 +82,23 @@ class RepoInspector:
 
         return resolved
 
+    def is_ignored_path(self, path: Union[str, Path]) -> bool:
+        """Check if a file/dir inside the repository is ignored based on its repository-relative path."""
+        try:
+            rel_path = Path(path).resolve().relative_to(self.repo_path)
+        except ValueError:
+            return True
+
+        # Check directory segments relative to repo_path (so ancestor dirs like 'data/' don't match)
+        for part in rel_path.parent.parts:
+            if should_ignore_dir(part):
+                return True
+        if Path(path).is_dir() and should_ignore_dir(rel_path.name):
+            return True
+        if should_ignore_file(rel_path.name):
+            return True
+        return False
+
     def to_relative_path(self, path: Union[str, Path]) -> str:
         """Convert a path into a clean, normalized repository-relative forward-slash path."""
         resolved = self.resolve_safe_path(path)
@@ -157,10 +174,8 @@ class RepoInspector:
             if not item.is_file():
                 continue
 
-            # Respect ignore patterns
-            if any(should_ignore_dir(part) for part in item.parent.parts):
-                continue
-            if should_ignore_file(item.name):
+            # Respect ignore patterns (evaluated on repo-relative paths)
+            if self.is_ignored_path(item):
                 continue
             if extensions and item.suffix.lower() not in extensions:
                 continue
@@ -209,8 +224,7 @@ class RepoInspector:
             target_files = [
                 p
                 for p in self.repo_path.rglob("*.py")
-                if not any(should_ignore_dir(part) for part in p.parent.parts)
-                and not should_ignore_file(p.name)
+                if not self.is_ignored_path(p)
             ]
 
         for py_file in target_files:

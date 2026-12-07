@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
+import re
+import threading
+import time
 import urllib.parse
+from collections import defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse
 
 from gitcontext.agent.orchestrator import AgentOrchestrator
@@ -32,6 +37,7 @@ from gitcontext.server.models import (
     RepositorySelectRequest,
     RunTestRequest,
     SearchRequest,
+    SetPasswordRequest,
     URLValidateRequest,
     UserLoginRequest,
     UserRegisterRequest,
@@ -43,26 +49,48 @@ router = APIRouter(prefix="/api")
 logger = logging.getLogger(__name__)
 
 
+def _load_vector_store(index_dir: Path) -> Optional[Any]:
+    """Load QdrantVectorStore from index_dir/qdrant if present and available."""
+    qdrant_dir = index_dir / "qdrant"
+    if not qdrant_dir.exists():
+        return None
+    try:
+        from gitcontext.vector_store import QdrantVectorStore
+
+        vstore = QdrantVectorStore(storage_path=qdrant_dir, in_memory=False)
+        return vstore if vstore.is_available() else None
+    except Exception:
+        return None
+
+
 class ServerState:
     """Holds active repository and service instances."""
+
+    def _index_dir_for_repo(self, repo_path: Path) -> Path:
+        """Compute a dedicated index directory per repository path."""
+        resolved = repo_path.resolve()
+        slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", resolved.name).strip("_") or "repo"
+        short_hash = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:10]
+        return self.workspace_root / "data" / "indexes" / f"{slug}_{short_hash}"
 
     def __init__(self) -> None:
         self.workspace_root = Path.cwd().resolve()
         # Default to synthetic_bug_repo fixture if it exists, otherwise current directory
         bug_repo = self.workspace_root / "fixtures" / "synthetic_bug_repo"
         if bug_repo.is_dir():
-            self.active_repo_path = bug_repo
+            self.active_repo_path = bug_repo.resolve()
         else:
             self.active_repo_path = self.workspace_root
 
-        self.index_dir = self.workspace_root / "data" / "index"
+        self.index_dir = self._index_dir_for_repo(self.active_repo_path)
         self.github_service = GitHubService(repos_dir=self.workspace_root / "data" / "repos")
         try:
             self.llm_client = get_llm_client()
         except Exception:
             from gitcontext.llm import MockLLMClient
             self.llm_client = MockLLMClient()
-        self.registry = AgentToolRegistry(self.active_repo_path, index_dir=self.index_dir)
+        vstore = _load_vector_store(self.index_dir)
+        self.registry = AgentToolRegistry(self.active_repo_path, index_dir=self.index_dir, vector_store=vstore)
         self.orchestrator = AgentOrchestrator(self.registry, llm_client=self.llm_client)
         self.db = get_db()
         self.auth_service = AuthService(db=self.db)
@@ -77,13 +105,21 @@ class ServerState:
             raise NotADirectoryError(f"Path is not a directory: {path_str}")
 
         self.active_repo_path = target
-        if reindex or not (self.index_dir / "chunks.jsonl").exists():
+        self.index_dir = self._index_dir_for_repo(target)
+        _, meta = load_index(self.index_dir)
+        needs_reindex = (
+            reindex
+            or meta is None
+            or Path(meta.repository_path).resolve() != self.active_repo_path
+        )
+        if needs_reindex:
             try:
                 index_repository(self.active_repo_path, self.index_dir)
             except Exception as e:
-                pass
+                logger.warning(f"Failed to index repository '{self.active_repo_path}': {e}")
 
-        self.registry = AgentToolRegistry(self.active_repo_path, index_dir=self.index_dir)
+        vstore = _load_vector_store(self.index_dir)
+        self.registry = AgentToolRegistry(self.active_repo_path, index_dir=self.index_dir, vector_store=vstore)
         self.orchestrator = AgentOrchestrator(self.registry, llm_client=self.llm_client)
         return {
             "repository_name": self.active_repo_path.name,
@@ -277,7 +313,7 @@ def select_repository(
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@router.get("/repository/tree")
+@router.get("/repository/tree", dependencies=[Depends(_auth_gate)])
 def get_file_tree() -> List[Dict[str, Any]]:
     """Generate recursive file tree for the active repository."""
     inspector = RepoInspector(state.active_repo_path)
@@ -318,7 +354,7 @@ def get_file_tree() -> List[Dict[str, Any]]:
     return build_tree(root)
 
 
-@router.get("/repository/file")
+@router.get("/repository/file", dependencies=[Depends(_auth_gate)])
 def read_file(
     file_path: str = Query(..., description="Repository-relative file path"),
     start_line: Optional[int] = Query(None, ge=1),
@@ -437,7 +473,7 @@ def rollback_patch(req: PatchActionRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(e))
 
 
-@router.get("/patches")
+@router.get("/patches", dependencies=[Depends(_auth_gate)])
 def list_patches() -> List[Dict[str, Any]]:
     """List all staged or applied patches."""
     return [p.to_dict() for p in state.registry.patch_manager.list_patches()]
@@ -453,7 +489,7 @@ def run_tests_endpoint(req: RunTestRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/search")
+@router.get("/search", dependencies=[Depends(_auth_gate)])
 def search_codebase(
     query: str = Query(..., description="Search query"),
     top_k: int = Query(5, ge=1, le=20),
@@ -463,7 +499,7 @@ def search_codebase(
     return res.get("result", {})
 
 
-@router.get("/symbols")
+@router.get("/symbols", dependencies=[Depends(_auth_gate)])
 def get_symbols(
     query: Optional[str] = Query(None, description="Symbol name query"),
     file_path: Optional[str] = Query(None, description="Optional target file path"),
@@ -476,6 +512,34 @@ def get_symbols(
 # ---------------------------------------------------------------------------
 # Authentication & GitHub OAuth Endpoints
 # ---------------------------------------------------------------------------
+_rate_limit_lock = threading.Lock()
+_rate_limit_buckets: Dict[str, List[float]] = defaultdict(list)
+
+
+def _enforce_auth_rate_limit(
+    request: Request,
+    action: str,
+    max_attempts: int = 20,
+    window_seconds: int = 60,
+) -> None:
+    """Apply a sliding-window rate limit per client IP on auth endpoints."""
+    client_ip = request.client.host if request.client else "unknown"
+    bucket_key = f"{action}:{client_ip}"
+    now = time.monotonic()
+    cutoff = now - window_seconds
+
+    with _rate_limit_lock:
+        timestamps = [ts for ts in _rate_limit_buckets[bucket_key] if ts > cutoff]
+        if len(timestamps) >= max_attempts:
+            _rate_limit_buckets[bucket_key] = timestamps
+            raise HTTPException(
+                status_code=429,
+                detail="Too many authentication attempts. Please wait a minute and try again.",
+            )
+        timestamps.append(now)
+        _rate_limit_buckets[bucket_key] = timestamps
+
+
 def _get_current_user(authorization: Optional[str] = Header(None)) -> Optional[Dict[str, Any]]:
     """Helper to extract active user from Authorization: Bearer <token> header."""
     if not authorization or not authorization.startswith("Bearer "):
@@ -485,8 +549,9 @@ def _get_current_user(authorization: Optional[str] = Header(None)) -> Optional[D
 
 
 @router.post("/auth/register")
-def register_user(req: UserRegisterRequest) -> Dict[str, Any]:
+def register_user(req: UserRegisterRequest, request: Request) -> Dict[str, Any]:
     """Register a new user account with email and password."""
+    _enforce_auth_rate_limit(request, "register")
     try:
         user = state.auth_service.register_email_user(
             email=req.email,
@@ -506,8 +571,9 @@ def register_user(req: UserRegisterRequest) -> Dict[str, Any]:
 
 
 @router.post("/auth/login")
-def login_user(req: UserLoginRequest) -> Dict[str, Any]:
+def login_user(req: UserLoginRequest, request: Request) -> Dict[str, Any]:
     """Authenticate with email and password."""
+    _enforce_auth_rate_limit(request, "login")
     user = state.auth_service.authenticate_email(req.email, req.password)
     if not user:
         raise HTTPException(status_code=401, detail="Invalid email or password.")
@@ -518,6 +584,30 @@ def login_user(req: UserLoginRequest) -> Dict[str, Any]:
         "token": token,
         "user": user,
     }
+
+
+@router.post("/auth/set-password")
+def set_account_password(
+    req: SetPasswordRequest,
+    authorization: Optional[str] = Header(None),
+) -> Dict[str, Any]:
+    """Set or update password (and optional email) for the current signed-in user."""
+    current_user = _get_current_user(authorization)
+    if not current_user:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    try:
+        updated_user = state.auth_service.set_password_for_user(
+            user_id=current_user["id"],
+            password=req.password,
+            email=req.email,
+        )
+        return {
+            "status": "password_updated",
+            "user": updated_user,
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.post("/auth/logout")

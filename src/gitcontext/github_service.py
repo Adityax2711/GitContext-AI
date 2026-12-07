@@ -347,6 +347,18 @@ class GitHubService:
                 env=env,
             )
             if res.returncode == 0:
+                # Strip any embedded access token from .git/config so it is never persisted on disk
+                if active_token and auth_clone_url != clone_url:
+                    try:
+                        subprocess.run(
+                            ["git", "-C", str(target_dir), "remote", "set-url", "origin", clone_url],
+                            capture_output=True,
+                            text=True,
+                            timeout=15,
+                            env=env,
+                        )
+                    except Exception as e:
+                        logger.warning(f"Could not strip token from git remote URL: {e}")
                 return True, "Git clone succeeded."
 
             # Filter auth token out of logged stderr

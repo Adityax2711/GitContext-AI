@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useState } from 'react'
 import {
   FolderGit2,
   Sparkles,
@@ -29,6 +29,7 @@ interface NavbarProps {
   onCurrentUserUpdated?: (user: AuthUser | null) => void
   onRepoImported: (path: string) => Promise<void>
   openGitHubOnLoad?: boolean
+  onClearOpenGitHubOnLoad?: () => void
   authMessage?: string | null
 }
 
@@ -65,16 +66,13 @@ export const Navbar: React.FC<NavbarProps> = ({
   onCurrentUserUpdated,
   onRepoImported,
   openGitHubOnLoad,
+  onClearOpenGitHubOnLoad,
   authMessage,
 }) => {
   const [showRepoModal, setShowRepoModal] = useState(false)
   const [showGitHubModal, setShowGitHubModal] = useState(false)
-
-  // Re-open the GitHub modal when the browser comes back from GitHub OAuth
-  useEffect(() => {
-    if (openGitHubOnLoad) setShowGitHubModal(true)
-  }, [openGitHubOnLoad])
   const [customPath, setCustomPath] = useState('')
+  const isGitHubModalOpen = showGitHubModal || Boolean(openGitHubOnLoad)
 
   const activeRepoName =
     status?.active_repository?.name || activeRepoPath.split(/[\\/]/).pop() || 'Repository'
@@ -334,17 +332,22 @@ export const Navbar: React.FC<NavbarProps> = ({
       )}
 
       {/* GitHub Modal */}
-      <GitHubModal
-        isOpen={showGitHubModal}
-        onClose={() => setShowGitHubModal(false)}
-        onRepoImported={onRepoImported}
-        githubUser={githubUser}
-        onUserUpdated={onUserUpdated}
-        currentUser={currentUser}
-        onCurrentUserUpdated={onCurrentUserUpdated}
-        externalError={authMessage}
-        showReposOnOpen={openGitHubOnLoad}
-      />
+      {isGitHubModalOpen && (
+        <GitHubModal
+          isOpen={isGitHubModalOpen}
+          onClose={() => {
+            setShowGitHubModal(false)
+            onClearOpenGitHubOnLoad?.()
+          }}
+          onRepoImported={onRepoImported}
+          githubUser={githubUser}
+          onUserUpdated={onUserUpdated}
+          currentUser={currentUser}
+          onCurrentUserUpdated={onCurrentUserUpdated}
+          externalError={authMessage}
+          showReposOnOpen={openGitHubOnLoad}
+        />
+      )}
     </>
   )
 }

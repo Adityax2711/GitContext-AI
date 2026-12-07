@@ -27,6 +27,27 @@ logger = logging.getLogger(__name__)
 # Password hashing constants
 PBKDF2_ITERATIONS = 100_000
 SALT_BYTES = 16
+MIN_PASSWORD_LENGTH = 6
+MAX_PASSWORD_LENGTH = 256
+
+
+def _validate_email_format(email: str) -> str:
+    """Normalize and validate an email address."""
+    clean_email = email.strip().lower()
+    if not clean_email or any(ch.isspace() for ch in clean_email) or "@" not in clean_email:
+        raise ValueError("A valid email address is required.")
+    local, _, domain = clean_email.partition("@")
+    if not local or not domain or "." not in domain or domain.startswith(".") or domain.endswith("."):
+        raise ValueError("A valid email address is required.")
+    return clean_email
+
+
+def _validate_password_policy(password: str) -> None:
+    """Enforce minimum and maximum password length bounds."""
+    if len(password) < MIN_PASSWORD_LENGTH:
+        raise ValueError(f"Password must be at least {MIN_PASSWORD_LENGTH} characters long.")
+    if len(password) > MAX_PASSWORD_LENGTH:
+        raise ValueError(f"Password must be at most {MAX_PASSWORD_LENGTH} characters long.")
 
 
 def hash_password(password: str, salt: Optional[str] = None) -> Tuple[str, str]:
@@ -125,11 +146,8 @@ class AuthService:
         name: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Register a new user with email and password."""
-        clean_email = email.strip().lower()
-        if not clean_email or "@" not in clean_email:
-            raise ValueError("A valid email address is required.")
-        if len(password) < 6:
-            raise ValueError("Password must be at least 6 characters long.")
+        clean_email = _validate_email_format(email)
+        _validate_password_policy(password)
 
         pw_hash, salt = hash_password(password)
         now = datetime.now(timezone.utc).isoformat()
@@ -152,6 +170,8 @@ class AuthService:
 
     def authenticate_email(self, email: str, password: str) -> Optional[Dict[str, Any]]:
         """Authenticate user by email and password."""
+        if not password or len(password) > MAX_PASSWORD_LENGTH:
+            return None
         clean_email = email.strip().lower()
         with self.db.connection() as conn:
             row = conn.execute(
@@ -174,15 +194,17 @@ class AuthService:
         """Create a secure session token with expiration."""
         token = secrets.token_hex(32)
         now = datetime.now(timezone.utc)
+        now_iso = now.isoformat()
         expires_at = (now + timedelta(days=ttl_days)).isoformat()
 
         with self.db.connection() as conn:
+            conn.execute("DELETE FROM sessions WHERE expires_at <= ?;", (now_iso,))
             conn.execute(
                 """
                 INSERT INTO sessions (token, user_id, expires_at, created_at)
                 VALUES (?, ?, ?, ?);
                 """,
-                (token, user_id, expires_at, now.isoformat()),
+                (token, user_id, expires_at, now_iso),
             )
         return token
 
@@ -238,15 +260,17 @@ class AuthService:
         """Generate and record a cryptographically secure anti-CSRF state token."""
         state = secrets.token_urlsafe(32)
         now = datetime.now(timezone.utc)
+        now_iso = now.isoformat()
         expires_at = (now + timedelta(minutes=15)).isoformat()
 
         with self.db.connection() as conn:
+            conn.execute("DELETE FROM oauth_states WHERE expires_at <= ?;", (now_iso,))
             conn.execute(
                 """
                 INSERT INTO oauth_states (state, user_id, action, redirect_uri, expires_at, created_at)
                 VALUES (?, ?, ?, ?, ?, ?);
                 """,
-                (state, user_id, action, redirect_uri, expires_at, now.isoformat()),
+                (state, user_id, action, redirect_uri, expires_at, now_iso),
             )
         return state
 
@@ -344,21 +368,29 @@ class AuthService:
         except Exception as e:
             return None, None, f"Network error connecting to GitHub: {e}"
 
-        # Fetch verified primary email
-        primary_email = profile.get("email")
-        if not primary_email:
-            try:
-                email_req = urllib.request.Request("https://api.github.com/user/emails", headers=headers)
-                with urllib.request.urlopen(email_req, timeout=10) as resp:
-                    emails = json.loads(resp.read().decode("utf-8"))
+        # Fetch verified primary email (never accept unverified emails from /user/emails)
+        primary_email: Optional[str] = None
+        verified_emails: list[str] = []
+        emails_fetched = False
+        try:
+            email_req = urllib.request.Request("https://api.github.com/user/emails", headers=headers)
+            with urllib.request.urlopen(email_req, timeout=10) as resp:
+                emails = json.loads(resp.read().decode("utf-8"))
+                emails_fetched = isinstance(emails, list)
+                if emails_fetched:
                     for em in emails:
-                        if em.get("primary") and em.get("verified"):
-                            primary_email = em.get("email")
-                            break
-                    if not primary_email and emails:
-                        primary_email = emails[0].get("email")
-            except Exception:
-                pass
+                        if em.get("verified") and em.get("email"):
+                            verified_emails.append(em["email"])
+                            if em.get("primary") and not primary_email:
+                                primary_email = em["email"]
+                    if not primary_email and verified_emails:
+                        primary_email = verified_emails[0]
+        except Exception:
+            pass
+
+        if not primary_email and not emails_fetched:
+            # Fallback only if /user/emails was unavailable (e.g. scoped PAT without user:email)
+            primary_email = profile.get("email")
 
         return profile, primary_email, None
 
@@ -390,11 +422,16 @@ class AuthService:
                 )
                 return self.get_user_by_id(row["id"])  # type: ignore
 
-            # 2. If email provided, check if existing email account can be linked safely
+            # 2. If email provided, check if an existing account holds that email
             if email:
-                row_email = conn.execute("SELECT * FROM users WHERE email = ?;", (email.lower(),)).fetchone()
+                clean_email = email.strip().lower()
+                row_email = conn.execute("SELECT * FROM users WHERE email = ?;", (clean_email,)).fetchone()
                 if row_email:
-                    # Link account if not already linked to another github
+                    # Do not auto-link onto an unverified email/password account (prevents pre-auth takeover)
+                    if row_email["password_hash"] and row_email["github_id"] is None:
+                        raise ValueError(
+                            "An account with this email already exists. Please sign in with your email and password first, then link your GitHub account."
+                        )
                     if row_email["github_id"] is not None and row_email["github_id"] != github_id:
                         raise ValueError(
                             "This email is already associated with a different GitHub account. Please sign in with your email first."
@@ -461,6 +498,46 @@ class AuthService:
                 WHERE id = ?;
                 """,
                 (github_id, github_login, avatar_url, token, now, user_id),
+            )
+
+        return self.get_user_by_id(user_id)  # type: ignore
+
+    def set_password_for_user(
+        self,
+        user_id: int,
+        password: str,
+        email: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Set or update password (and optionally email) for an authenticated user."""
+        _validate_password_policy(password)
+        pw_hash, salt = hash_password(password)
+        now = datetime.now(timezone.utc).isoformat()
+
+        with self.db.connection() as conn:
+            user = conn.execute("SELECT * FROM users WHERE id = ?;", (user_id,)).fetchone()
+            if not user:
+                raise ValueError("User not found.")
+
+            target_email = user["email"]
+            if email and email.strip():
+                clean_email = _validate_email_format(email)
+                existing = conn.execute(
+                    "SELECT id FROM users WHERE email = ? AND id != ?;",
+                    (clean_email, user_id),
+                ).fetchone()
+                if existing:
+                    raise ValueError("This email address is already associated with another account.")
+                target_email = clean_email
+            elif not target_email:
+                raise ValueError("An email address is required before setting a password.")
+
+            conn.execute(
+                """
+                UPDATE users
+                SET email = ?, password_hash = ?, salt = ?, updated_at = ?
+                WHERE id = ?;
+                """,
+                (target_email, pw_hash, salt, now, user_id),
             )
 
         return self.get_user_by_id(user_id)  # type: ignore

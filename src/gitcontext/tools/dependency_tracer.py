@@ -26,8 +26,7 @@ class DependencyTracer:
         return [
             p
             for p in self.repo_path.rglob("*.py")
-            if not any(should_ignore_dir(part) for part in p.parent.parts)
-            and not should_ignore_file(p.name)
+            if not self.inspector.is_ignored_path(p)
         ]
 
     def _extract_call_name(
@@ -175,6 +174,14 @@ class DependencyTracer:
             visitor.visit(tree)
 
         return results
+
+    def inspect_function_dependencies(
+        self,
+        function_name: str,
+        file_path: Union[str, Path],
+    ) -> Dict[str, Any]:
+        """Alias for trace_function_callees used by agent tools."""
+        return self.trace_function_callees(function_name=function_name, file_path=file_path)
 
     def trace_function_callees(
         self,

@@ -144,19 +144,31 @@ def test_api_github_import(client: TestClient, tmp_path: Path):
     mock_resp.read.return_value = zip_content
     mock_resp.__enter__.return_value = mock_resp
 
-    with patch.object(state.github_service, "_clone_with_git", return_value=(False, "mock")):
-        with patch.object(state.github_service, "check_repository_access", return_value=(True, None, None)):
-            with patch("urllib.request.urlopen", return_value=mock_resp):
-                resp = client.post(
-                    "/api/github/import",
-                    json={
-                        "repository_url": "https://github.com/testowner/quickrepo",
-                        "reindex": True,
-                    },
-                )
-                assert resp.status_code == 200
-                data = resp.json()
-                assert data["status"] == "imported"
-                assert "quickrepo" in data["repository_name"]
-                assert data["index"]["total_files"] >= 1
-                assert data["index"]["total_chunks"] >= 1
+    orig_repos_dir = state.github_service.repos_dir
+    orig_active = state.active_repo_path
+    orig_ws = state.workspace_root
+    state.github_service.repos_dir = tmp_path / "repos"
+    state.github_service.repos_dir.mkdir(parents=True, exist_ok=True)
+    state.workspace_root = tmp_path
+    try:
+        with patch.object(state.github_service, "_clone_with_git", return_value=(False, "mock")):
+            with patch.object(state.github_service, "check_repository_access", return_value=(True, None, None)):
+                with patch("urllib.request.urlopen", return_value=mock_resp):
+                    resp = client.post(
+                        "/api/github/import",
+                        json={
+                            "repository_url": "https://github.com/testowner/quickrepo",
+                            "reindex": True,
+                        },
+                    )
+                    assert resp.status_code == 200
+                    data = resp.json()
+                    assert data["status"] == "imported"
+                    assert "quickrepo" in data["repository_name"]
+                    assert data["index"]["total_files"] >= 1
+                    assert data["index"]["total_chunks"] >= 1
+    finally:
+        state.github_service.repos_dir = orig_repos_dir
+        state.workspace_root = orig_ws
+        if orig_active.is_dir():
+            state.select_repo(str(orig_active), reindex=False)

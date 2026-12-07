@@ -127,3 +127,33 @@ def test_agent_orchestrator_investigate_flow(synthetic_bug_repo_path: Path):
     assert result.test_results.get("all_passed") is True
     assert len(result.citations) >= 1
     assert any("math_ops.py" in c.file_path for c in result.citations)
+
+
+def test_tools_work_inside_data_repos_directory(tmp_path: Path):
+    repo_dir = tmp_path / "data" / "repos" / "owner_demo"
+    repo_dir.mkdir(parents=True)
+    (repo_dir / "calc.py").write_text(
+        "def helper():\n    return 1 / 0\n\ndef entry():\n    return helper()\n",
+        encoding="utf-8",
+    )
+
+    registry = AgentToolRegistry(repo_dir)
+    symbols_res = registry.execute("find_symbols", {"name_query": "helper"})
+    assert symbols_res["status"] == "success"
+    assert symbols_res["result"]["total_found"] >= 1
+
+    search_res = registry.execute("search_codebase", {"query": "helper", "top_k": 3})
+    assert search_res["status"] == "success"
+    assert len(search_res["result"]["matches"]) >= 1
+
+    static_res = registry.execute("run_static_analysis", {})
+    assert static_res["status"] == "success"
+    assert any("ZERO_DIVISION" in f["rule_id"] for f in static_res["result"]["findings"])
+
+    callers_res = registry.execute("find_callers", {"target_symbol": "helper"})
+    assert callers_res["status"] == "success"
+    assert callers_res["result"]["total_callers"] >= 1
+
+    deps_res = registry.execute("inspect_dependencies", {"function_name": "entry", "file_path": "calc.py"})
+    assert deps_res["status"] == "success"
+    assert any(c["target_symbol"] == "helper" for c in deps_res["result"]["callees"])

@@ -282,7 +282,7 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
           </div>
           <span style={{ color: '#8b949e' }}>
             {patch.test_verification.failed_tests === 0
-              ? 'Fix verified: zero division crash resolved.'
+              ? 'All isolated tests passed with patch applied.'
               : 'Some test assertions still failing.'}
           </span>
         </div>

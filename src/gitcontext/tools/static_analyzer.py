@@ -169,8 +169,7 @@ class StaticAnalyzer:
             targets = [
                 p
                 for p in self.repo_path.rglob("*.py")
-                if not any(should_ignore_dir(part) for part in p.parent.parts)
-                and not should_ignore_file(p.name)
+                if not self.inspector.is_ignored_path(p)
             ]
 
         for py_file in targets:

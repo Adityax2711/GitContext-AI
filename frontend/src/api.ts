@@ -163,7 +163,21 @@ export async function rejectPatch(patchId: string): Promise<any> {
 export async function verifyPatchInIsolation(
   patchId: string,
   testPath?: string
-): Promise<{ status: string; passed: boolean; test_summary: TestExecutionSummary }> {
+): Promise<{
+  patch_id: string
+  executed: boolean
+  total_tests: number
+  passed_tests: number
+  failed_tests: number
+  errors?: number
+  pre_failures?: number
+  fixed_known_bug?: boolean
+  all_passed: boolean
+  regressions?: boolean
+  raw_output?: string
+  failures?: any[]
+  status: string
+}> {
   const res = await fetch(`${API_BASE}/patch/verify`, {
     method: 'POST',
     headers: getHeaders({ 'Content-Type': 'application/json' }),
@@ -172,12 +186,13 @@ export async function verifyPatchInIsolation(
   return handleResponse(res, 'Patch sandbox verification failed')
 }
 
-export async function rollbackPatch(filePath: string): Promise<any> {
-  const res = await fetch(`${API_BASE}/patch/rollback?file_path=${encodeURIComponent(filePath)}`, {
+export async function rollbackPatch(patchId: string): Promise<any> {
+  const res = await fetch(`${API_BASE}/patch/rollback`, {
     method: 'POST',
-    headers: getHeaders(),
+    headers: getHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ patch_id: patchId }),
   })
-  return handleResponse(res, 'Failed to rollback file')
+  return handleResponse(res, 'Failed to rollback patch')
 }
 
 export async function runDirectTests(testPath?: string): Promise<TestExecutionSummary> {
@@ -268,6 +283,18 @@ export async function disconnectGitHub(): Promise<any> {
     headers: getHeaders(),
   })
   return handleResponse(res, 'Failed to disconnect GitHub account')
+}
+
+export async function setAccountPassword(data: {
+  password: string
+  email?: string
+}): Promise<{ status: string; user: AuthUser }> {
+  const res = await fetch(`${API_BASE}/auth/set-password`, {
+    method: 'POST',
+    headers: getHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(data),
+  })
+  return handleResponse(res, 'Failed to set account password')
 }
 
 // ---------------------------------------------------------------------------

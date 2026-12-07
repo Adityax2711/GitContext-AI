@@ -153,3 +153,132 @@ def test_fetch_user_repositories_without_token_raises_401():
     with pytest.raises(GitHubServiceError) as exc:
         GitHubService(token="").fetch_user_repositories()
     assert exc.value.status_code == 401
+
+
+# --- 8. Verified email & pre-auth takeover prevention ---------------------------------------
+def test_fetch_github_email_ignores_unverified_emails():
+    svc = AuthService()
+    profile_resp = MagicMock()
+    profile_resp.read.return_value = json.dumps({"id": 777, "login": "unverified-user", "email": None}).encode()
+    profile_resp.__enter__.return_value = profile_resp
+
+    emails_resp = MagicMock()
+    emails_resp.read.return_value = json.dumps(
+        [{"email": "victim@example.com", "primary": True, "verified": False}]
+    ).encode()
+    emails_resp.__enter__.return_value = emails_resp
+
+    with patch("urllib.request.urlopen", side_effect=[profile_resp, emails_resp]):
+        profile, email, err = svc.fetch_github_profile_and_email("ghp_dummy")
+
+    assert err is None
+    assert profile is not None
+    assert email is None
+
+
+def test_github_oauth_cannot_auto_takeover_existing_password_account(client: TestClient):
+    svc = state.auth_service
+    svc.register_email_user("victim@example.com", "VictimPass123")
+    with pytest.raises(ValueError, match="already exists"):
+        svc.login_or_create_github_user(
+            {"id": 5555, "login": "attacker", "avatar_url": ""},
+            token="ghp_attacker",
+            email="victim@example.com",
+        )
+
+
+# --- 9. Set-password flow for OAuth users & disconnect --------------------------------------
+def test_oauth_user_can_set_password_and_disconnect_github(client: TestClient):
+    svc = state.auth_service
+    oauth_user = svc.login_or_create_github_user(
+        {"id": 4444, "login": "oauth_dev", "avatar_url": ""},
+        token="ghp_oauth_dev",
+        email=None,
+    )
+    assert oauth_user["has_password"] is False
+    sess_token = svc.create_session(oauth_user["id"])
+    headers = {"Authorization": f"Bearer {sess_token}"}
+
+    # Cannot disconnect before setting email + password
+    res_fail = client.post("/api/auth/github/disconnect", headers=headers)
+    assert res_fail.status_code == 400
+
+    # Set email + password via API
+    res_set = client.post(
+        "/api/auth/set-password",
+        json={"email": "oauth_dev@example.com", "password": "NewStrongPassword1"},
+        headers=headers,
+    )
+    assert res_set.status_code == 200, res_set.text
+    assert res_set.json()["user"]["has_password"] is True
+    assert res_set.json()["user"]["email"] == "oauth_dev@example.com"
+
+    # Now disconnecting GitHub succeeds
+    res_disc = client.post("/api/auth/github/disconnect", headers=headers)
+    assert res_disc.status_code == 200
+    assert res_disc.json()["user"]["github"]["connected"] is False
+
+
+# --- 10. Auth gate protects repository read endpoints when enabled --------------------------
+def test_login_gate_blocks_repo_read_endpoints_when_enabled(client: TestClient, monkeypatch):
+    monkeypatch.setenv("GITCONTEXT_REQUIRE_AUTH", "1")
+    assert client.get("/api/repository/tree").status_code == 401
+    assert client.get("/api/repository/file", params={"file_path": "README.md"}).status_code == 401
+    assert client.get("/api/search", params={"query": "test"}).status_code == 401
+    assert client.get("/api/symbols").status_code == 401
+    assert client.get("/api/patches").status_code == 401
+
+
+# --- 11. Git clone strips embedded token from .git/config -----------------------------------
+def test_clone_with_git_strips_token_from_remote(tmp_path: Path):
+    svc = GitHubService(repos_dir=tmp_path)
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        m = MagicMock()
+        m.returncode = 0
+        m.stderr = ""
+        return m
+
+    with patch("subprocess.run", side_effect=fake_run):
+        ok, _ = svc._clone_with_git(
+            "https://github.com/owner/private-repo.git",
+            tmp_path / "dest",
+            override_token="ghp_secret_tok",
+        )
+
+    assert ok is True
+    assert len(calls) == 2
+    assert "ghp_secret_tok@github.com" in calls[0][-2]
+    assert calls[1] == [
+        "git",
+        "-C",
+        str(tmp_path / "dest"),
+        "remote",
+        "set-url",
+        "origin",
+        "https://github.com/owner/private-repo.git",
+    ]
+
+
+# --- 12. Password validation & auth rate limiting -------------------------------------------
+def test_auth_validation_and_rate_limit(client: TestClient):
+    from gitcontext.server.routes import _rate_limit_buckets, _rate_limit_lock
+
+    with pytest.raises(ValueError):
+        state.auth_service.register_email_user("bad-email@", "ValidPass123")
+    with pytest.raises(ValueError):
+        state.auth_service.register_email_user("ok@example.com", "a" * 300)
+
+    with _rate_limit_lock:
+        _rate_limit_buckets.clear()
+    try:
+        for _ in range(20):
+            res = client.post("/api/auth/login", json={"email": "nobody@example.com", "password": "wrong"})
+            assert res.status_code == 401
+        res_limited = client.post("/api/auth/login", json={"email": "nobody@example.com", "password": "wrong"})
+        assert res_limited.status_code == 429
+    finally:
+        with _rate_limit_lock:
+            _rate_limit_buckets.clear()

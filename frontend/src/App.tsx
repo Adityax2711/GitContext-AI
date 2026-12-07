@@ -66,10 +66,11 @@ export const App: React.FC = () => {
 
   // Initial load
   useEffect(() => {
-    initApp()
+    void initApp()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const initApp = async () => {
+  async function initApp() {
     // 1. Check for the OAuth callback result. The server returns it in the URL *fragment*
     //    (#auth_token=...&login_success=true or #auth_error=...), which is never sent to servers
     //    or written to access logs. The old ?auth_token= query form is still accepted.
@@ -111,7 +112,7 @@ export const App: React.FC = () => {
             })
           }
         }
-      } catch (e) {
+      } catch {
         // Unauthenticated is fine
       }
 
@@ -127,7 +128,7 @@ export const App: React.FC = () => {
         if (gh.authenticated && gh.user) {
           setGithubUser(gh.user)
         }
-      } catch (e) {
+      } catch {
         // Unauthenticated GitHub is fine
       }
 
@@ -218,7 +219,17 @@ export const App: React.FC = () => {
     try {
       const repos = await fetchRepositories()
       setRepositories(repos)
-    } catch (e) {
+    } catch {
+      // Ignore
+    }
+  }
+
+  const handleCurrentUserUpdated = async (user: AuthUser | null) => {
+    setCurrentUser(user)
+    try {
+      const repos = await fetchRepositories()
+      setRepositories(repos)
+    } catch {
       // Ignore
     }
   }
@@ -337,14 +348,24 @@ export const App: React.FC = () => {
     setIsLoading(true)
     try {
       const res = await verifyPatchInIsolation(patchId)
+      const summary: TestExecutionSummary = {
+        executed: Boolean(res.executed),
+        total_tests: res.total_tests ?? 0,
+        passed_tests: res.passed_tests ?? 0,
+        failed_tests: res.failed_tests ?? 0,
+        errors: res.errors ?? 0,
+        failures: res.failures ?? [],
+        status: res.status,
+        raw_output: res.raw_output,
+      }
       if (currentPatch) {
         setCurrentPatch({
           ...currentPatch,
-          test_verification: res.test_summary,
-          status: res.passed ? 'verified' : currentPatch.status,
+          test_verification: summary,
+          status: res.all_passed ? 'verified' : currentPatch.status,
         })
       }
-      setTestSummary(res.test_summary)
+      setTestSummary(summary)
     } catch (e: any) {
       alert(`Failed to verify patch: ${e.message}`)
     } finally {
@@ -382,9 +403,10 @@ export const App: React.FC = () => {
         githubUser={githubUser}
         onUserUpdated={setGithubUser}
         currentUser={currentUser}
-        onCurrentUserUpdated={setCurrentUser}
+        onCurrentUserUpdated={handleCurrentUserUpdated}
         onRepoImported={handleRepoImported}
         openGitHubOnLoad={openGitHubOnLoad}
+        onClearOpenGitHubOnLoad={() => setOpenGitHubOnLoad(false)}
         authMessage={authMessage}
       />
 

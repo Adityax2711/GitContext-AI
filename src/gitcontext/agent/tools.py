@@ -202,7 +202,7 @@ class AgentToolRegistry:
         if not function_name or not file_path:
             return {"error": "Both function_name and file_path are required"}
 
-        return self.tracer.inspect_function_dependencies(
+        return self.tracer.trace_function_callees(
             function_name=function_name,
             file_path=file_path,
         )
